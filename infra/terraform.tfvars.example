@@ -1,7 +1,0 @@
-owner          = "JawadAbu-alshar"
-prefix         = "ai381-lab4"
-image          = "churn-api"
-image_tag      = "local"
-host_port      = 8001
-replicas       = 1
-restart_policy = "unless-stopped"

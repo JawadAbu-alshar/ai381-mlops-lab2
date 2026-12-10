@@ -24,22 +24,30 @@ resource "docker_image" "api" {
 }
 
 resource "docker_container" "api" {
-  count   = var.replicas
-  name    = "${var.prefix}-api-${count.index}"
-  image   = docker_image.api.image_id
-  restart = var.restart_policy
-
-  memory = 1024
-  cpus   = "0.5"
+  count       = var.replicas
+  name        = "${var.prefix}-api-${count.index}"
+  image       = docker_image.api.image_id
+  restart     = var.restart_policy
+  memory      = var.memory_mb
+  memory_swap = var.memory_mb
+  cpus        = "0.5"
 
   ports {
-    internal = 8000
+    internal = var.container_port
     external = var.host_port + count.index
     ip       = "127.0.0.1"
   }
 
   networks_advanced {
     name = docker_network.lab.name
+  }
+
+  healthcheck {
+    test         = ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:${var.container_port}${var.health_path}')"]
+    interval     = "10s"
+    timeout      = "5s"
+    start_period = "10s"
+    retries      = 3
   }
 
   dynamic "labels" {
