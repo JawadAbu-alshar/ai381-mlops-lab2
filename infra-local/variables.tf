@@ -43,7 +43,7 @@ variable "restart_policy" {
 variable "memory_mb" {
   description = "Container memory limit in MB"
   type        = number
-  default     = 512
+  default     = 768
 }
 
 variable "container_port" {
