@@ -47,3 +47,10 @@ jobs:
           docker tag ai381-churn:${{ github.sha }} \
             "$IMAGE_NAME:${{ github.sha }}"
           docker push "$IMAGE_NAME:${{ github.sha }}"
+
+      - name: Tag and push short SHA image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          docker tag "ai381-churn:${GITHUB_SHA}" "$IMAGE_NAME:${SHORT_SHA}"
+          docker push "$IMAGE_NAME:${SHORT_SHA}"
