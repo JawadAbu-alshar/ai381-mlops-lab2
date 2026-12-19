@@ -11,4 +11,4 @@ resources:
 images:
   - name: churn-api
     newName: ghcr.io/jawadabu-alshar/ai381-mlops-lab2
-    newTag: "e856834"
+    newTag: "bf221b8"
