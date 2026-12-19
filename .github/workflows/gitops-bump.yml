@@ -1,0 +1,153 @@
+name: GitOps image bump
+
+on:
+  workflow_run:
+    workflows: ["Docker Build and Security Scan"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+
+concurrency:
+  group: gitops-bump-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bump:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+      KUSTOMIZATION: deploy/base/kustomization.yaml
+    steps:
+      - name: Check out the published commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.GITOPS_TOKEN }}
+          persist-credentials: true
+
+      - name: Check whether this commit should be deployed
+        id: eligibility
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          main_sha=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [[ "$main_sha" != "$SOURCE_SHA" ]]; then
+            echo "Skipping: main has moved past the published commit."
+            exit 0
+          fi
+
+          parent=$(git rev-parse "$SOURCE_SHA^")
+          messages=$(git log --format=%B "$parent..$SOURCE_SHA")
+          if grep -Eiq '^[[:space:]]*(\*[[:space:]]+)?(deploy: churn-api |revert[[:space:]]|this reverts commit[[:space:]])' <<< "$messages"; then
+            echo "Skipping: deployment bump or revert."
+            exit 0
+          fi
+
+          manifest_changes=$(git diff --name-only "$parent" "$SOURCE_SHA" -- "$KUSTOMIZATION")
+          if [[ -n "$manifest_changes" ]]; then
+            previous_manifest_commit=$(git log -1 --format=%H "$parent" -- "$KUSTOMIZATION")
+            if [[ -n "$previous_manifest_commit" ]]; then
+              echo "Skipping: explicit change to an existing Kustomization."
+              exit 0
+            fi
+          else
+            source_changes=$(git diff --name-only "$parent" "$SOURCE_SHA" -- . \
+              ':(exclude)deploy/**' ':(exclude)monitoring/**' ':(exclude)infra-local/**' \
+              ':(exclude).github/workflows/gitops-bump.yml')
+            if [[ -z "$source_changes" ]]; then
+              echo "Skipping: deployment-only commit."
+              exit 0
+            fi
+          fi
+
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for CI on the published commit
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..30}; do
+            verdict=$(timeout 10s gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$SOURCE_SHA" -f branch=main -f event=push -f per_page=1 \
+              --jq '.workflow_runs[0] | if .status == "completed" then .conclusion else "pending" end')
+            case "$verdict" in
+              success) exit 0 ;;
+              pending) echo "Waiting for CI ($attempt/30)."; sleep 10 ;;
+              *) echo "::error::CI finished with conclusion: $verdict"; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for CI on $SOURCE_SHA."
+          exit 1
+
+      - name: Verify the image tag in GHCR
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.eligibility.outputs.image }}
+        run: |
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker manifest inspect "$IMAGE:${SOURCE_SHA::7}" > /dev/null
+
+      - name: Commit and push the image update to main
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          IMAGE: ${{ steps.eligibility.outputs.image }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path(os.environ["KUSTOMIZATION"])
+          contents = path.read_bytes()
+          pattern = re.compile(
+              rb"(?m)^(  - name: churn-api\r?\n    newName: )([^\s#]+)"
+              rb"([ \t]*(?:#[^\r\n]*)?\r?\n    newTag: )([^\s#]+)"
+              rb"(?=[ \t]*(?:#[^\r\n]*)?\r?$)"
+          )
+          matches = list(pattern.finditer(contents))
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one churn-api image with newName and newTag.")
+
+          entry = matches[0]
+          image = os.environ["IMAGE"].encode("ascii")
+          tag = os.environ["SOURCE_SHA"][:7].encode("ascii")
+          if (entry[2].strip(b"'\""), entry[4].strip(b"'\"")) != (image, tag):
+              updated = entry[1] + image + entry[3] + b'"' + tag + b'"'
+              path.write_bytes(contents[:entry.start()] + updated + contents[entry.end():])
+          PY
+
+          if git diff --quiet -- "$KUSTOMIZATION"; then
+            echo "Skipping: the image is already set."
+            exit 0
+          fi
+          git add -- "$KUSTOMIZATION"
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "deploy: churn-api ${SOURCE_SHA::7}"
+
+          main_sha=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [[ "$main_sha" != "$SOURCE_SHA" ]]; then
+            echo "Skipping: main changed while this bump was being prepared."
+            exit 0
+          fi
+          git push origin HEAD:refs/heads/main
