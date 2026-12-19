@@ -22,6 +22,7 @@ METADATA_PATH = ROOT / "metadata.json"
 model = joblib.load(MODEL_PATH)
 metadata = json.loads(METADATA_PATH.read_text()) if METADATA_PATH.exists() else {}
 
+# Lab 5: GitOps automatic rollout demonstration
 app = FastAPI(title="AI381 Lab 5 Churn API")
 
 HTTP_REQUESTS = Counter(
